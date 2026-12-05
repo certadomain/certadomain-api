@@ -4,7 +4,7 @@
     "title": "Certadomain API",
     "version": "1.0.0",
     "summary": "Registration-free, DNS-only domain security checks.",
-    "description": "JSON API behind https://certadomain.com. No API key. Every analysis is DNS / registry / CT data only, except `tls`, which makes ordinary HTTPS connections to port 443 of the domain's web hosts; target web pages are never fetched.\n\n**Rate limit.** 60 units per 5 minutes per client IP (fixed window). Most calls cost 1, `tls` costs 2, `takeover` and `lookalike` cost 5. Every response carries `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` (seconds until the window ends); 429 adds `Retry-After`. An edge rate limit of 100 requests per 5 minutes per IP also applies.\n\n**Errors.** 4xx/5xx bodies are `application/problem+json` (RFC 9457) with a stable `error` code. The exception is 404 (unknown path, or an id that is not stored), whose body is replaced by an HTML page at the CDN; use the status code. An expired report is a 410 with a normal problem body.\n\n**Caching.** Results are stored per domain (about 1 hour; CT 2 hours); `cached` and `analyzed_at` say which you got. There is no way to force a refresh.\n\n**Compatibility.** Within /v1, fields are only added, never removed or renamed; ignore unknown properties. Scores and grades are a prioritization aid and their weighting may change - rely on `findings[].code` for decisions.\n\n**Browsers.** CORS allows only https://certadomain.com. Call the API from your server, not from another site's page.",
+    "description": "JSON API behind https://certadomain.com. No API key. Every analysis is DNS / registry / CT data only, except `tls`, which makes ordinary HTTPS connections to port 443 of the domain's web hosts, and `bimi`, which fetches the logo and certificate named in the BIMI record (port 443, one GET each); target web pages are never fetched.\n\n**Rate limit.** 60 units per 5 minutes per client IP (fixed window). Most calls cost 1, `tls` and `bimi` cost 2, `takeover` and `lookalike` cost 5. Every response carries `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` (seconds until the window ends); 429 adds `Retry-After`. An edge rate limit of 100 requests per 5 minutes per IP also applies.\n\n**Errors.** 4xx/5xx bodies are `application/problem+json` (RFC 9457) with a stable `error` code. The exception is 404 (unknown path, or an id that is not stored), whose body is replaced by an HTML page at the CDN; use the status code. An expired report is a 410 with a normal problem body.\n\n**Caching.** Results are stored per domain (about 1 hour; CT 2 hours); `cached` and `analyzed_at` say which you got. There is no way to force a refresh.\n\n**Compatibility.** Within /v1, fields are only added, never removed or renamed; ignore unknown properties. Scores and grades are a prioritization aid and their weighting may change - rely on `findings[].code` for decisions.\n\n**Browsers.** CORS allows only https://certadomain.com. Call the API from your server, not from another site's page.",
     "license": {
       "name": "Free to use within the rate limit"
     },
@@ -489,6 +489,66 @@
         }
       }
     },
+    "/bimi": {
+      "get": {
+        "operationId": "getBimi",
+        "tags": [
+          "Analysis"
+        ],
+        "summary": "BIMI record, logo and certificate",
+        "description": "Reads <selector>._bimi.<domain> (then the organizational domain's), checks the DMARC prerequisites (quarantine or reject with pct=100, sp not none, on the domain and its organizational domain), fetches the l= logo and checks it against SVG Tiny PS, and fetches the a= certificate (VMC / CMC: type, expiry, names, embedded logo). One HTTPS GET to each of the l= and a= hosts, port 443 only, redirects not followed. Signatures, the certificate chain and revocation are not verified. Counts as 2 against the rate limit.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/domain"
+          },
+          {
+            "name": "selector",
+            "in": "query",
+            "required": false,
+            "description": "BIMI selector (letters, digits, hyphens, dots). Default `default`.",
+            "schema": {
+              "type": "string",
+              "default": "default"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "headers": {
+              "RateLimit-Limit": {
+                "$ref": "#/components/headers/RateLimit-Limit"
+              },
+              "RateLimit-Remaining": {
+                "$ref": "#/components/headers/RateLimit-Remaining"
+              },
+              "RateLimit-Reset": {
+                "$ref": "#/components/headers/RateLimit-Reset"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Bimi"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The check is busy (it shares the TLS check's small concurrency). Sent by API Gateway. Retry after a few seconds."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/ServerError"
+          }
+        }
+      }
+    },
     "/reports": {
       "post": {
         "operationId": "createReport",
@@ -851,6 +911,11 @@
                   },
                   "voids": {
                     "type": "integer"
+                  },
+                  "tree": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": "Where the lookups come from: {domain, record, multiple, count, terms: [{term, lookups, child?, repeat?, deep?}]}. One entry per DNS-querying term; a term's lookups include everything below it (child is the same shape). repeat: target already counted; deep: counted but not described (breakdown size limit)."
                   }
                 }
               }
@@ -1119,6 +1184,11 @@
               },
               "voids": {
                 "type": "integer"
+              },
+              "tree": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Where the lookups come from: {domain, record, multiple, count, terms: [{term, lookups, child?, repeat?, deep?}]}. One entry per DNS-querying term; a term's lookups include everything below it (child is the same shape). repeat: target already counted; deep: counted but not described (breakdown size limit)."
               }
             }
           },
@@ -1633,6 +1703,307 @@
           "cached"
         ]
       },
+      "Bimi": {
+        "type": "object",
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "selector": {
+            "type": "string",
+            "description": "The BIMI selector looked up (default `default`)."
+          },
+          "record": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The BIMI record found; null when there is none.",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Where it was found: <selector>._bimi.<domain>, or the organizational domain's."
+              },
+              "raw": {
+                "type": "string"
+              },
+              "tags": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "lps": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "via_cname": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The CNAME target the name points at (often a BIMI hosting vendor)."
+              },
+              "from_org_domain": {
+                "type": "boolean"
+              }
+            }
+          },
+          "dmarc": {
+            "type": "object",
+            "description": "The DMARC policy that applies to the domain (author) and to its organizational domain (org); null where there is none.",
+            "properties": {
+              "author": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "domain": {
+                    "type": "string"
+                  },
+                  "record": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "policy": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "pct": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "sp": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "inherited": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "org": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "domain": {
+                    "type": "string"
+                  },
+                  "record": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "policy": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "pct": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "sp": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "inherited": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          },
+          "logo": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from_evidence": {
+                "type": "boolean"
+              },
+              "bytes": {
+                "type": "integer"
+              },
+              "svgz": {
+                "type": "boolean"
+              },
+              "sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Of the SVG after gzip expansion."
+              },
+              "preview_blocked": {
+                "type": "boolean",
+                "description": "True when the SVG has a DOCTYPE, an element outside SVG Tiny PS, an event attribute or an external reference; svg_b64 is then null."
+              },
+              "svg_b64": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The SVG (expanded), base64, for display in an <img> only."
+              }
+            }
+          },
+          "evidence": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The certificate at a=. Signatures, the chain and revocation are not verified.",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "type": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "VMC",
+                  "CMC",
+                  null
+                ]
+              },
+              "mark_type": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "subject_o": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "trademark_country": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "trademark_number": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "issuer": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "not_before": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "not_after": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "days_left": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "san": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "san_count": {
+                "type": "integer"
+              },
+              "chain_length": {
+                "type": "integer"
+              },
+              "bimi_policy": {
+                "type": "boolean"
+              },
+              "logo_sha256": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "description": "category: record, dmarc, logo, evidence, evidence_logo."
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "ready",
+              "no_evidence",
+              "not_ready",
+              "declined",
+              "none"
+            ],
+            "description": "ready: meets the conditions for a logo (mailbox providers still decide per sender). no_evidence: no a= certificate (Gmail and Apple Mail show no logo). declined: the record opts out."
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "False when a lookup or fetch could not finish (the result is then cached for 10 minutes)."
+          },
+          "analyzed_at": {
+            "type": "integer"
+          },
+          "cached": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "domain",
+          "selector",
+          "findings",
+          "verdict",
+          "analyzed_at",
+          "cached"
+        ]
+      },
       "ReportRequest": {
         "type": "object",
         "properties": {
@@ -1750,7 +2121,7 @@
           "see": {
             "type": "string",
             "format": "uri",
-            "description": "Related page. On `rate_limited`: the pricing page for higher limits."
+            "description": "Related page. On `rate_limited`: the rate-limit section of the API docs."
           }
         },
         "required": [
@@ -1819,7 +2190,7 @@
     },
     "responses": {
       "BadRequest": {
-        "description": "Missing or invalid input: `missing_domain`, `invalid_domain`, `invalid_json`, `invalid_tool`, `invalid_id`.",
+        "description": "Missing or invalid input: `missing_domain`, `invalid_domain`, `invalid_selector`, `invalid_json`, `invalid_tool`, `invalid_id`.",
         "content": {
           "application/problem+json": {
             "schema": {
